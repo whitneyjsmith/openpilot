@@ -11,6 +11,15 @@
 #   --wipe-identity     DESTRUCTIVE. Erase the device identity, saved Wi-Fi
 #                       networks and recorded drives. Use this before you
 #                       sell, lend, or hand off the hardware.
+#   --no-recording      Stop drive recordings and logs from persisting to
+#                       flash: mounts RAM-backed tmpfs over the recording and
+#                       log directories. Recording/logging keeps running
+#                       normally during the session (on-device debugging
+#                       still works), but nothing survives a reboot or power
+#                       loss. Does NOT persist across reboots by itself —
+#                       re-run this flag after every boot to keep it in
+#                       effect. A long drive can fill the tmpfs (backed by
+#                       RAM); size is capped via TMPFS_SIZE (default 512m).
 #
 #   --all               Shortcut for: --harden --disable-network
 #                       (a non-destructive lockdown; leaves identity intact)
@@ -26,7 +35,8 @@
 #     the data partition, use the built-in reset (system/ui/reset.py) or the
 #     "Reset" option in the device settings.
 #   * Everything here is reversible except --wipe-identity. Re-enabling the
-#     network / SSH just means turning them back on in openpilot settings.
+#     network / SSH just means turning them back on in openpilot settings;
+#     --no-recording is undone by a reboot or by unmounting the tmpfs.
 #
 set -euo pipefail
 
@@ -35,6 +45,8 @@ PARAMS_ROOT="${PARAMS_ROOT:-/data/params}"
 PARAMS_DIR="${PARAMS_ROOT}/${OPENPILOT_PREFIX:-d}"
 PERSIST_ROOT="${PERSIST_ROOT:-/persist}"
 REALDATA_DIR="${REALDATA_DIR:-/data/media/0/realdata}"
+LOG_DIR="${LOG_DIR:-/data/log}"
+TMPFS_SIZE="${TMPFS_SIZE:-512m}"
 NM_CONN_DIRS=(
   "/data/etc/NetworkManager/system-connections"
   "/run/NetworkManager/system-connections"
@@ -186,6 +198,29 @@ harden() {
   info "security hardening applied"
 }
 
+disable_recording() {
+  info "${BOLD}Disabling persistent local recording/logging${NC}"
+  warn "mounting RAM-backed tmpfs (size=${TMPFS_SIZE}) over recordings and logs."
+  warn "recording/logging still runs normally, but nothing survives a reboot"
+  warn "or power loss, and a long drive can fill RAM. This does NOT persist"
+  warn "across reboots by itself — re-run --no-recording after every boot."
+
+  for d in "$REALDATA_DIR" "$LOG_DIR"; do
+    run as_root mkdir -p "$d"
+    # preserve the existing owner/mode so the (non-root) daemons that write
+    # here can still write after the tmpfs mount replaces the directory's
+    # backing storage.
+    local owner mode
+    owner="$(stat -c '%u:%g' "$d" 2>/dev/null || echo "0:0")"
+    mode="$(stat -c '%a' "$d" 2>/dev/null || echo "755")"
+    info "mounting tmpfs over ${d}"
+    run as_root mount -t tmpfs -o "size=${TMPFS_SIZE},mode=0${mode}" tmpfs "$d"
+    run as_root chown "$owner" "$d"
+  done
+
+  info "local recording/logging is now RAM-only; nothing persists to flash"
+}
+
 wipe_identity() {
   info "${BOLD}WIPE IDENTITY${NC} — for selling or sharing this hardware"
   warn "This permanently erases the device identity, saved Wi-Fi networks,"
@@ -235,15 +270,17 @@ wipe_identity() {
 DO_NET=false
 DO_HARDEN=false
 DO_WIPE=false
+DO_NORECORD=false
 MODE_GIVEN=false
 
 [[ $# -eq 0 ]] && { usage; exit 0; }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --disable-network) DO_NET=true;    MODE_GIVEN=true ;;
-    --harden)          DO_HARDEN=true; MODE_GIVEN=true ;;
-    --wipe-identity)   DO_WIPE=true;   MODE_GIVEN=true ;;
+    --disable-network) DO_NET=true;      MODE_GIVEN=true ;;
+    --harden)          DO_HARDEN=true;   MODE_GIVEN=true ;;
+    --wipe-identity)   DO_WIPE=true;     MODE_GIVEN=true ;;
+    --no-recording)    DO_NORECORD=true; MODE_GIVEN=true ;;
     --all)             DO_NET=true; DO_HARDEN=true; MODE_GIVEN=true ;;
     -n|--dry-run)      DRY_RUN=true ;;
     -y|--yes)          ASSUME_YES=true ;;
@@ -260,8 +297,9 @@ assert_device
 $DRY_RUN && warn "dry-run: no changes will be made"
 
 # Order matters: harden + disable-network first, wipe last.
-$DO_HARDEN && harden
-$DO_NET    && disable_network
-$DO_WIPE   && wipe_identity
+$DO_HARDEN   && harden
+$DO_NET      && disable_network
+$DO_NORECORD && disable_recording
+$DO_WIPE     && wipe_identity
 
 info "${BOLD}done.${NC}"
