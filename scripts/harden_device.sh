@@ -104,14 +104,31 @@ confirm() {
 
 have() { command -v "$1" >/dev/null 2>&1; }
 
+# Owner (uid:gid) that openpilot's own Params writer expects to own
+# PARAMS_DIR (whatever unprivileged account manager.py runs as). Falls back
+# to PARAMS_ROOT's owner if PARAMS_DIR doesn't exist yet.
+params_owner() {
+  if [[ -e "$PARAMS_DIR" ]]; then
+    stat -c '%u:%g' "$PARAMS_DIR" 2>/dev/null
+  elif [[ -e "$PARAMS_ROOT" ]]; then
+    stat -c '%u:%g' "$PARAMS_ROOT" 2>/dev/null
+  fi
+}
+
 set_param() {
   local key="$1" val="$2"
   info "set param ${key}=${val}"
   if $DRY_RUN; then log "    ${YELLOW}dry-run:${NC} write ${PARAMS_DIR}/${key}"; return; fi
+  local owner; owner="$(params_owner)"
   as_root mkdir -p "$PARAMS_DIR"
+  [[ -n "$owner" ]] && as_root chown "$owner" "$PARAMS_DIR"
   # atomic-ish write, mirroring how Params stores values (one file per key)
   local tmp; tmp="$(as_root mktemp "${PARAMS_DIR}/.tmp_harden_XXXXXX")"
   printf '%s' "$val" | as_root tee "$tmp" >/dev/null
+  # Params::put() writes as the (unprivileged) openpilot process and never
+  # chowns/chmods its own files, so anything we write here as root has to be
+  # handed back to that owner or openpilot can't read/overwrite it later.
+  [[ -n "$owner" ]] && as_root chown "$owner" "$tmp"
   as_root mv -f "$tmp" "${PARAMS_DIR}/${key}"
 }
 
@@ -188,11 +205,13 @@ harden() {
     del_path "$ak"
   done
 
-  # 2. Lock down permissions on the identity key material that remains.
-  if [[ -d "${PERSIST_ROOT}/comma" ]]; then
-    run as_root chmod 700 "${PERSIST_ROOT}/comma" || true
-    [[ -f "${PERSIST_ROOT}/comma/id_rsa" ]] && \
-      run as_root chmod 600 "${PERSIST_ROOT}/comma/id_rsa" || true
+  # 2. Lock down permissions on the private key only. Deliberately NOT
+  #    chmod'ing the containing directory to 700: dongle_id/id_rsa.pub live
+  #    there too and are read by unprivileged openpilot daemons at every
+  #    boot, so restricting the directory's traversal bit would lock them
+  #    out entirely (permission denied on every boot), not just SSH access.
+  if [[ -f "${PERSIST_ROOT}/comma/id_rsa" ]]; then
+    run as_root chmod 600 "${PERSIST_ROOT}/comma/id_rsa" || true
   fi
 
   info "security hardening applied"
