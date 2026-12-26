@@ -1,4 +1,5 @@
 import sys
+import time
 from pathlib import Path
 
 from openpilot.common.hardware import AGNOS
@@ -29,7 +30,16 @@ def chestnut_present() -> bool:
       pass
   return False
 
+def wait_for_chestnut(timeout: float = 10.) -> None:
+  # the cable is detected before chestnut enumerates
+  st = time.monotonic()
+  while not chestnut_present():
+    if time.monotonic() - st > timeout:
+      raise TimeoutError("chestnut did not enumerate")
+    time.sleep(0.1)
+
 def chestnut_compiled() -> bool:
   path = modeld_pkl_path(chestnut=True)
-  return path.is_file() and all(
+  # the big model is only built for releases, in a dev checkout it's a git LFS pointer
+  return path.is_file() and path.stat().st_size > 1024 and all(
     (MODELS_DIR / f'big_driving_warp_{size}_tinygrad.pkl').is_file() for size in ('1344x760', '1928x1208'))
